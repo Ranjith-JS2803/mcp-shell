@@ -6,17 +6,27 @@ size guard. Grouped in one file since they're all "the MCP-gateway logic"
 
 import asyncio
 import json
+import logging
 import os
-from contextlib import AsyncExitStack
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
 
-from mcp import ClientSession
+from mcp import ClientSession, MCPError
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import CallToolResult
+from mcp.types import INVALID_REQUEST, CallToolResult
+
+logger = logging.getLogger("gateway")
+
+T = TypeVar("T")
 
 MCP_SERVER_URL = os.environ.get("MCP_SERVER_URL", "http://ecommerce-mcp-server:8002/mcp")
 
 MAX_ITEMS = 500
 MAX_BYTES = 256 * 1024
+
+RECONNECT_DELAY = 2.0  # seconds between attempts while the server is down
+SESSION_WAIT = 10.0  # how long a request waits for a reconnect before failing
+PING_TIMEOUT = 3.0  # must stay under the container healthcheck's own timeout
 
 
 class PayloadTooLarge(Exception):
@@ -25,49 +35,100 @@ class PayloadTooLarge(Exception):
         super().__init__(f"structuredContent is {payload_bytes} bytes, exceeds {MAX_BYTES}")
 
 
+def _is_session_lost(e: MCPError) -> bool:
+    """True when the server doesn't know our session, i.e. it restarted.
+    It rejects the request before running anything, so retrying is safe."""
+    return e.code == INVALID_REQUEST and e.message in ("Session not found", "Session terminated")
+
+
 class MCPGateway:
-    """Owns the one persistent MCP session, opened at gateway startup and
-    reused for every request — not one session per call."""
+    """Owns the one persistent MCP session, reused for every request — not
+    one session per call — and replaced whenever the server restarts.
+
+    A session has to be closed by the same task that opened it, so a
+    background task holds it. Request handlers only borrow it, and report
+    it as lost when the server stops recognising it.
+    """
 
     def __init__(self, url: str = MCP_SERVER_URL) -> None:
         self.url = url
-        self._stack = AsyncExitStack()
         self.session: ClientSession | None = None
+        self._ready = asyncio.Event()
+        self._lost = asyncio.Event()
+        self._holder: asyncio.Task | None = None
+        self._last_error: Exception | None = None
         self._template_cache: dict[str, str] = {}
         self.cache_hits = 0
         self.cache_misses = 0
 
     # -- session lifecycle --------------------------------------------------
 
-    async def connect(self, retries: int = 15, delay: float = 2.0) -> None:
-        """Retries instead of crashing gateway's startup — depends_on only
+    async def connect(self, timeout: float = 30.0) -> None:
+        """Waits instead of crashing gateway's startup — depends_on only
         gates container start order, not "the MCP server can actually
         handle a session.initialize() yet"."""
-        last_exc: Exception | None = None
-        for attempt in range(retries):
-            stack = AsyncExitStack()
-            try:
-                read, write = await stack.enter_async_context(streamable_http_client(self.url))
-                session = await stack.enter_async_context(ClientSession(read, write))
-                await session.initialize()
-            except Exception as e:
-                last_exc = e
-                await stack.aclose()
-                if attempt < retries - 1:
-                    await asyncio.sleep(delay)
-                continue
-            self._stack = stack
-            self.session = session
-            return
-        raise RuntimeError(f"Could not connect to MCP server at {self.url} after {retries} attempts") from last_exc
+        self._holder = asyncio.create_task(self._hold_session())
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout)
+        except TimeoutError:
+            await self.close()
+            raise RuntimeError(f"Could not connect to MCP server at {self.url} in {timeout}s") from self._last_error
 
     async def close(self) -> None:
-        await self._stack.aclose()
-        self.session = None
+        if self._holder is not None:
+            self._holder.cancel()
+            await asyncio.gather(self._holder, return_exceptions=True)
+            self._holder = None
+
+    async def _hold_session(self) -> None:
+        while True:
+            try:
+                async with (
+                    streamable_http_client(self.url) as (read, write),
+                    ClientSession(read, write) as session,
+                ):
+                    await session.initialize()
+                    self._template_cache.clear()  # a restarted server may ship new templates
+                    self._lost.clear()
+                    self.session = session
+                    self._ready.set()
+                    try:
+                        await self._lost.wait()
+                    finally:
+                        self._ready.clear()
+                        self.session = None
+                logger.warning("MCP session lost, reconnecting")
+            except Exception as e:
+                self._last_error = e
+                logger.warning("MCP connection failed, retrying in %ss: %r", RECONNECT_DELAY, e)
+                await asyncio.sleep(RECONNECT_DELAY)
+
+    async def _borrow_session(self) -> ClientSession:
+        try:
+            await asyncio.wait_for(self._ready.wait(), SESSION_WAIT)
+        except TimeoutError:
+            pass
+        if self.session is None:
+            raise ConnectionError("not connected to the MCP server")
+        return self.session
+
+    async def _request(self, send: Callable[[ClientSession], Awaitable[T]]) -> T:
+        session = await self._borrow_session()
+        try:
+            return await send(session)
+        except MCPError as e:
+            if not _is_session_lost(e):
+                raise
+        # Several requests can fail on the same session at once; only the
+        # first one should discard it, not the replacement.
+        if self.session is session:
+            self._ready.clear()
+            self._lost.set()
+        return await send(await self._borrow_session())
 
     async def ping(self) -> bool:
         try:
-            await self.list_tools()
+            await asyncio.wait_for(self.list_tools(), PING_TIMEOUT)
             return True
         except Exception:
             return False
@@ -75,17 +136,14 @@ class MCPGateway:
     # -- MCP calls ------------------------------------------------------------
 
     async def list_tools(self):
-        assert self.session is not None, "MCPGateway not connected"
-        result = await self.session.list_tools()
+        result = await self._request(lambda s: s.list_tools())
         return result.tools
 
     async def call_tool(self, tool_name: str, arguments: dict) -> CallToolResult:
-        assert self.session is not None, "MCPGateway not connected"
-        return await self.session.call_tool(tool_name, arguments)
+        return await self._request(lambda s: s.call_tool(tool_name, arguments))
 
     async def read_resource(self, uri: str) -> str:
-        assert self.session is not None, "MCPGateway not connected"
-        result = await self.session.read_resource(uri)
+        result = await self._request(lambda s: s.read_resource(uri))
         return result.contents[0].text
 
     # -- template cache ---------------------------------------------------------
