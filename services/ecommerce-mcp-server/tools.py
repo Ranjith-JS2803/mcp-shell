@@ -121,10 +121,15 @@ def _orders_table_page(page: int, status: str | None, region: str | None) -> dic
 
 def orders_report_table(status: str | None = None, region: str | None = None) -> CallToolResult:
     page_data = _orders_table_page(1, status, region)
+    # The model only sees this text, never the rows, so it has to name the
+    # filters — otherwise the reply claims the table wasn't filtered.
+    filters = ", ".join(f"{k} = {v}" for k, v in {"region": region, "status": status}.items() if v)
+    scope = f"Orders filtered by {filters}" if filters else "All orders, no filters applied"
+    summary = f"{scope}: {page_data['total_count']} matching rows, first {len(page_data['rows'])} loaded."
     return CallToolResult(
         content=[
             ResourceLink(name="Orders Table", uri="orders-table-template://", mimeType="text/html"),
-            TextContent(type="text", text=f"Orders page 1 of {page_data['total_count']} total rows."),
+            TextContent(type="text", text=summary),
         ],
         structured_content=page_data,
     )
